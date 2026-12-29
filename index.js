@@ -10,10 +10,7 @@ const PAGE_ACCESS_TOKEN = process.env.PAGE_ACCESS_TOKEN;
 const APP_SECRET = process.env.APP_SECRET;
 const VERIFY_TOKEN = process.env.VERIFY_TOKEN;
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
-
-// तुम्हारे बारे में जानकारी Render के BOT_PROFILE में रखी जाएगी।
-const BOT_PROFILE = process.env.BOT_PROFILE || 
-  "I am an AI assistant replying on behalf of the Instagram account owner. Do not invent personal facts.";
+const BOT_PROFILE = process.env.BOT_PROFILE || "I am an AI assistant replying on behalf of the Instagram account owner.";
 
 const processedMessages = new Set();
 
@@ -21,7 +18,6 @@ app.get("/", (req, res) => {
   res.send("Instagram AI Bot is Running!");
 });
 
-// Meta webhook verification
 app.get("/webhook", (req, res) => {
   const mode = req.query["hub.mode"];
   const token = req.query["hub.verify_token"];
@@ -31,10 +27,9 @@ app.get("/webhook", (req, res) => {
     return res.status(200).send(challenge);
   }
 
-  res.sendStatus(403);
+  return res.sendStatus(403);
 });
 
-// Generate natural AI reply
 async function getAIReply(message) {
   const response = await fetch("https://api.openai.com/v1/responses", {
     method: "POST",
@@ -51,15 +46,14 @@ Owner information:
 ${BOT_PROFILE}
 
 Rules:
-- Reply naturally and conversationally, like a friendly chat.
-- Detect the language used by the sender.
-- Reply in the same language: Hindi, Hinglish, or English.
-- Keep replies friendly, clear and reasonably short.
-- Understand the conversation before replying.
+- Reply naturally and conversationally.
+- Reply in the same language as the sender.
+- Understand the message before replying.
+- Keep replies friendly and reasonably short.
 - Never invent facts about the owner.
-- Never reveal private information that is not in the owner information.
-- Do not pretend to be a human. If asked, explain that you are an AI assistant.
-- Do not send spam or unsolicited messages.
+- Never reveal private information.
+- Be transparent that you are an AI assistant if asked.
+- Never send unsolicited messages.
 `,
       input: message,
       max_output_tokens: 250
@@ -69,14 +63,13 @@ Rules:
   const data = await response.json();
 
   if (!response.ok) {
-    console.error("AI error:", data);
+    console.error("AI API error:", data);
     throw new Error("AI response failed");
   }
 
   return data.output_text?.trim() || "Sorry, abhi reply nahi kar pa raha.";
 }
 
-// Send reply to Instagram
 async function sendInstagramReply(recipientId, message) {
   const url =
     `https://graph.facebook.com/v27.0/${PAGE_ID}/messages` +
@@ -101,49 +94,65 @@ async function sendInstagramReply(recipientId, message) {
     throw new Error("Instagram message failed");
   }
 
-  console.log("Reply sent successfully");
+  console.log("Instagram reply sent successfully");
 }
 
-// Process incoming Instagram messages
+async function handleMessage(senderId, message) {
+  if (!senderId || !message?.text || message.is_echo) return;
+
+  const messageId = message.mid;
+
+  if (messageId && processedMessages.has(messageId)) return;
+
+  if (messageId) {
+    processedMessages.add(messageId);
+    if (processedMessages.size > 2000) {
+      processedMessages.clear();
+    }
+  }
+
+  try {
+    console.log("Incoming message event received");
+
+    const reply = await getAIReply(message.text);
+    await sendInstagramReply(senderId, reply);
+  } catch (error) {
+    console.error("Message processing failed:", error.message);
+  }
+}
+
 async function processWebhook(event) {
-  if (event.object !== "instagram") return;
+  if (event.object !== "instagram") {
+    console.log("Webhook object:", event.object);
+    return;
+  }
 
   for (const entry of event.entry || []) {
+    // Instagram messaging format
     for (const item of entry.messaging || []) {
-      const senderId = item.sender?.id;
-      const message = item.message;
+      await handleMessage(item.sender?.id, item.message);
+    }
 
-      if (!senderId || !message?.text || message.is_echo) continue;
-
-      const messageId = message.mid;
-
-      if (messageId && processedMessages.has(messageId)) continue;
-
-      if (messageId) {
-        processedMessages.add(messageId);
-        if (processedMessages.size > 2000) {
-          processedMessages.clear();
-        }
-      }
-
-      try {
-        const aiReply = await getAIReply(message.text);
-        await sendInstagramReply(senderId, aiReply);
-      } catch (error) {
-        console.error("Message processing failed:", error.message);
+    // Changes format
+    for (const change of entry.changes || []) {
+      if (change.field === "messages") {
+        const value = change.value;
+        await handleMessage(value?.sender?.id, value?.message);
       }
     }
   }
 }
 
-// Receive Instagram webhook
 app.post(
   "/webhook",
   express.raw({ type: "application/json" }),
   (req, res) => {
+    console.log("Webhook POST received");
+
     const signature = req.get("X-Hub-Signature-256");
 
     if (!APP_SECRET || !signature || !Buffer.isBuffer(req.body)) {
+      console.log("Webhook signature missing or invalid");
       return res.sendStatus(403);
     }
 
@@ -161,6 +170,7 @@ app.post(
       received.length !== expectedBuffer.length ||
       !crypto.timingSafeEqual(received, expectedBuffer)
     ) {
+      console.log("Webhook signature verification failed");
       return res.sendStatus(403);
     }
 
@@ -169,8 +179,12 @@ app.post(
     try {
       event = JSON.parse(req.body.toString("utf8"));
     } catch {
+      console.log("Invalid webhook JSON");
       return res.sendStatus(400);
     }
+
+    console.log("Webhook signature verified");
+    console.log("Webhook object:", event.object);
 
     res.sendStatus(200);
     void processWebhook(event);
